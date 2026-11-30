@@ -15,6 +15,8 @@ async function get(path, params = {}) {
 
 export const goStops = () => get('/go/stops');
 export const goNext = code => get('/go/next', { stop: code });
+export const goAlerts = () => get('/go/alerts');
+export const ttcAlerts = () => get('/ttc/alerts');
 export const ttcRoutes = () => get('/ttc/routes');
 export const ttcRoute = r => get('/ttc/route', { r });
 export const ttcPredict = (stopId, r) => get('/ttc/predict', { stopId, r });

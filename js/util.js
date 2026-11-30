@@ -28,13 +28,20 @@ export const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) 
 const mix = (a, b, t) => '#' + [1, 3, 5].map(i =>
   Math.round(parseInt(a.slice(i, i + 2), 16) * t + parseInt(b.slice(i, i + 2), 16) * (1 - t)).toString(16).padStart(2, '0')).join('');
 
-// White text on yellow or orange fails WCAG contrast, so pick whichever of white or near-black reads better.
+// White is preferred on the line colours when it reads well enough
+// (contrast 2.4 or better, fine for the board's big bold text); black
+// only wins on very light backgrounds like Line 1 yellow or the light
+// map canvas, where white would be unreadable.
 export function palette(bg) {
-  const fg = contrast(bg, '#ffffff') >= contrast(bg, '#111111') ? '#ffffff' : '#111111';
+  const fg = contrast(bg, '#ffffff') >= 2.4 ? '#ffffff' : '#111111';
   let dim = mix(fg, bg, 0.78);
   if (contrast(dim, bg) < 4.5) dim = fg;
   return { bg, fg, dim };
 }
+
+// Pull a colour toward grey: the Colour delete mode keeps the line-colour
+// structure but drops the saturation, so the UI reads as grayscale.
+export const desat = hex => mix(hex, '#6B7280', 0.28);
 
 export function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
 

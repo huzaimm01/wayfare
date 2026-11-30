@@ -1,4 +1,4 @@
-import { h, fmtClock, minsUntil, setText } from './util.js';
+import { h, fmtClock, minsUntil, setText, desat } from './util.js';
 import { fetchDepartures } from './data.js';
 import { SUBWAY, REFRESH_MS } from './config.js';
 import { errorText } from './board.js';
@@ -45,7 +45,8 @@ export function mountTtcMap(ctx, onBus) {
 
   const themeName = () => (state.colour ? state.mapTheme : 'dark');
   let theme = MAP_THEMES[themeName()];
-  const canvas = () => (state.colour ? theme.canvas : '#2b2e35');
+  // Colour delete mode pulls the canvas toward grey, matching --bg.
+  const canvas = () => (state.colour ? (state.grey ? desat(theme.canvas) : theme.canvas) : '#2b2e35');
   // The palette is the canvas colour, so the bottom nav matches the map.
   ctx.setPalette(theme.canvas);
   // The nav is one continuous surface with the map: exactly the canvas
@@ -65,6 +66,10 @@ export function mountTtcMap(ctx, onBus) {
 
   const full = h('div', { class: 'map-full' });
   full.style.background = canvas();
+  // A loading state, so mounting the map never flashes an empty canvas
+  // while the data file is still coming in.
+  const loadingEl = h('p', { class: 'map-loading' }, 'Loading map');
+  full.append(loadingEl);
   root.replaceChildren(full);
 
   // ---- state kept across re-renders ----
@@ -76,7 +81,7 @@ export function mountTtcMap(ctx, onBus) {
   let W = 1000, H = 1000;
   let X = () => 0, Y = () => 0;
   let cam = { x: 0, y: 0, w: W };
-  let animId = 0, depTimer = 0, depTick = 0;
+  let animId = 0, depTimer = 0, depTick = 0, drawerCloseTimer = 0;
   let deps = [], depErr = null;
   let svg = null, trackEls = [], stationEls = new Map();
   const pointers = new Map();
@@ -91,7 +96,11 @@ export function mountTtcMap(ctx, onBus) {
   const pills = h('div', { class: 'map-pills' });
   const busBtn = h('button', { class: 'map-pill', type: 'button', style: 'justify-self:start' }, 'Bus & streetcar');
   busBtn.onclick = () => { if (onBus) onBus(); };
-  const top = h('div', { class: 'map-top' }, searchWrap, pills, busBtn);
+  // The combined map lives on the GO side; this jumps straight there with
+  // both networks already on.
+  const bothBtn = h('button', { class: 'map-pill', type: 'button', style: 'justify-self:start' }, 'GO + TTC');
+  bothBtn.onclick = () => { state.agency = 'go'; state.mapBoth = true; save(); ctx.navigate('surface'); };
+  const top = h('div', { class: 'map-top' }, searchWrap, pills, h('div', { class: 'map-top-row' }, busBtn, bothBtn));
   const zoomBox = h('div', { class: 'map-zoom' },
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomAt(0.7, cam.x + cam.w / 2, cam.y + (cam.w * H / W) / 2) }, '+'),
     h('button', { type: 'button', 'aria-label': 'Zoom out', onclick: () => zoomAt(1.4, cam.x + cam.w / 2, cam.y + (cam.w * H / W) / 2) }, '−'),
@@ -175,12 +184,14 @@ export function mountTtcMap(ctx, onBus) {
 
   // ---- search ----
   const drawDrop = () => {
-    const q = input.value.trim().toLowerCase();
+    const norm = s => s.toLowerCase().replace(/[.'-]/g, '');
+    const q = norm(input.value.trim());
     clr.hidden = !input.value;
     if (!q || !stations.length) { drop.hidden = true; drop.replaceChildren(); return; }
     // Stations starting with the query come first, so "Bloor" beats "Osgoode".
-    const hits = stations.filter(s => s.name.toLowerCase().includes(q))
-      .sort((a, b) => (a.name.toLowerCase().startsWith(q) ? 0 : 1) - (b.name.toLowerCase().startsWith(q) ? 0 : 1))
+    // Punctuation is ignored, so "St. Clair" finds the GTFS name "St Clair".
+    const hits = stations.filter(s => norm(s.name).includes(q))
+      .sort((a, b) => (norm(a.name).startsWith(q) ? 0 : 1) - (norm(b.name).startsWith(q) ? 0 : 1))
       .slice(0, 8);
     drop.replaceChildren(...hits.map(s => h('button', { type: 'button', onclick: () => {
       input.value = s.name; drop.hidden = true; clr.hidden = false;
@@ -200,6 +211,7 @@ export function mountTtcMap(ctx, onBus) {
   // every pointermove forces a layout each time, and that is what made
   // panning, pinching and the camera feel choppy on a phone.
   let svgRect = null;
+  let settleT = 0;
   function measureSvg() {
     if (!svg) return;
     const r = svg.getBoundingClientRect();
@@ -391,7 +403,17 @@ export function mountTtcMap(ctx, onBus) {
     svg._radar = radar;
     if (old) old.remove();
     full.prepend(svg);
+    loadingEl.remove();
     measureSvg();
+    // The view-enter animation (0.3 s) is often still running when the
+    // canvas first renders, so the rect above can sit up to 10 px low.
+    // Re-measure once the layout has settled, and never during a camera
+    // animation, or taps land a station off.
+    clearTimeout(settleT);
+    settleT = setTimeout(function settle() {
+      if (animId) { settleT = setTimeout(settle, 400); return; }
+      measureSvg();
+    }, 400);
     attachPointerHandlers();
     applyHighlight();
     renderRadar();
@@ -519,6 +541,8 @@ export function mountTtcMap(ctx, onBus) {
     return filter !== 'ALL' && selected.lines.includes(filter) ? filter : selected.lines[0];
   }
   function fillDrawer(st) {
+    clearTimeout(drawerCloseTimer);
+    drawer.classList.remove('closing');
     const line = activeLine();
     hubBadge.hidden = !(st.name === 'Union' || st.lines.length > 1);
     hubBadge.textContent = st.name === 'Union' ? 'Central hub' : 'Multi-line';
@@ -553,6 +577,16 @@ export function mountTtcMap(ctx, onBus) {
     loadDeps();
   }
   function closeDrawer() {
+    if (drawer.hidden) return;
+    // The drawer slides away instead of vanishing, like the sheets do.
+    clearTimeout(drawerCloseTimer);
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce) { doCloseDrawer(); return; }
+    drawer.classList.add('closing');
+    drawerCloseTimer = setTimeout(doCloseDrawer, 200);
+  }
+  function doCloseDrawer() {
+    drawer.classList.remove('closing');
     drawer.hidden = true;
     clearInterval(depTimer); clearInterval(depTick);
     // The radar stays on the station the board is set to, if any.
@@ -620,6 +654,7 @@ export function mountTtcMap(ctx, onBus) {
   return { unmount() {
     cancelAnim();
     clearInterval(depTimer); clearInterval(depTick);
+    clearTimeout(drawerCloseTimer);
     document.removeEventListener('click', closeDrop);
     window.removeEventListener('resize', onResize);
     document.body.classList.remove('map-nav-seamless');

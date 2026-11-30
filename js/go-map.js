@@ -1,6 +1,6 @@
-import { h, fmtClock, minsUntil, setText } from './util.js';
+import { h, fmtClock, minsUntil, setText, desat } from './util.js';
 import { fetchDepartures } from './data.js';
-import { GO_LINES, REFRESH_MS } from './config.js';
+import { GO_LINES, SUBWAY, REFRESH_MS } from './config.js';
 import { errorText } from './board.js';
 
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -36,6 +36,9 @@ const MAP_THEMES = {
   }
 };
 const LINE_ORDER = ['LW', 'LE', 'MI', 'KI', 'BR', 'RH', 'ST', 'UP'];
+// TTC line ids, for the combined GO + TTC mode. They are digits, GO line ids
+// are two letters, so a filter id can never mean both.
+const TTC_LINE_ORDER = ['1', '2', '4', '5', '6'];
 const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -47,7 +50,8 @@ export function mountGoMap(ctx) {
 
   const themeName = () => (state.colour ? state.mapTheme : 'dark');
   let theme = MAP_THEMES[themeName()];
-  const canvas = () => (state.colour ? theme.canvas : '#2b2e35');
+  // Colour delete mode pulls the canvas toward grey, matching --bg.
+  const canvas = () => (state.colour ? (state.grey ? desat(theme.canvas) : theme.canvas) : '#2b2e35');
   // The palette is the canvas colour, so the bottom nav matches the map.
   ctx.setPalette(theme.canvas);
   // The nav is one continuous surface with the map: exactly the canvas
@@ -67,22 +71,32 @@ export function mountGoMap(ctx) {
 
   const full = h('div', { class: 'map-full' });
   full.style.background = canvas();
+  // A loading state, so mounting the map never flashes an empty canvas
+  // while the data files are still coming in.
+  const loadingEl = h('p', { class: 'map-loading' }, 'Loading map');
+  full.append(loadingEl);
   root.replaceChildren(full);
 
   // ---- state kept across re-renders ----
   let lines = null, zones = {}, transfers = {};
   let stations = [], byCode = {};
+  // Combined GO + TTC mode: the TTC network drawn on the same map, same
+  // projection, same tap-to-drawer behaviour. TTC data loads lazily the
+  // first time the mode is turned on.
+  let ttcLines = null, ttcStations = [], ttcByName = {};
+  let both = !!state.mapBoth;
   let latMin = 0, latMax = 0;
   let filter = 'ALL';
   let selected = null;
   let W = 1000, H = 1000;
   let X = () => 0, Y = () => 0;
   let cam = { x: 0, y: 0, w: W };
-  let animId = 0, depTimer = 0, depTick = 0;
+  let animId = 0, depTimer = 0, depTick = 0, drawerCloseTimer = 0;
   let flingId = 0, lastHitR = -1;
   let moveHist = [];
   let deps = [], depErr = null;
   let svg = null, trackEls = [], stationEls = new Map();
+  let ttcTrackEls = [], ttcEls = new Map();
   const pointers = new Map();
   let dragStart = null, pinchStart = null;
 
@@ -133,33 +147,92 @@ export function mountGoMap(ctx) {
   function paintPills() {
     let activeBtn = null;
     for (const b of pills.children) {
+      if (b.dataset.mode === 'both') {
+        b.setAttribute('aria-pressed', String(both));
+        continue;
+      }
       const id = b.dataset.line, on = id === filter;
       b.setAttribute('aria-pressed', String(on));
       if (on) activeBtn = b;
+      const color = id === 'ALL' ? null : (TTC_LINE_ORDER.includes(id) ? SUBWAY[id].color : GO_LINES[id].color);
       if (on && id !== 'ALL') {
-        b.style.background = GO_LINES[id].color; b.style.color = '#fff';
+        b.style.background = color; b.style.color = '#fff';
         if (b._dot) b._dot.style.background = '#fff';
       } else {
         b.style.background = ''; b.style.color = '';
-        if (b._dot) b._dot.style.background = GO_LINES[id].color;
+        if (b._dot) b._dot.style.background = color;
       }
     }
     // Keep the active pill fully in view instead of clipped off the edge.
     if (activeBtn) activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   }
   function buildPills() {
-    const mk = id => {
-      const color = id === 'ALL' ? null : GO_LINES[id].color;
+    const mk = (id, meta) => {
+      const color = id === 'ALL' ? null : meta.color;
       const dot = color ? h('span', { class: 'dot', style: `background:${color}` }) : null;
-      const b = h('button', { class: 'map-pill', type: 'button' }, dot, id === 'ALL' ? 'All lines' : GO_LINES[id].name);
+      const b = h('button', { class: 'map-pill', type: 'button' }, dot, id === 'ALL' ? 'All lines' : meta.name);
       b.dataset.line = id; b._dot = dot;
       b.onclick = () => setFilter(id);
       return b;
     };
-    pills.replaceChildren(mk('ALL'), ...LINE_ORDER.map(mk));
+    // The mode pill first: it switches the whole map to the combined
+    // GO + TTC network. TTC line pills only exist in that mode, so a tap
+    // on one can never filter to a line that is not on the map.
+    const bothBtn = h('button', { class: 'map-pill', type: 'button' }, 'GO + TTC');
+    bothBtn.dataset.mode = 'both';
+    bothBtn.onclick = () => setBoth(!both);
+    pills.replaceChildren(bothBtn, mk('ALL'), ...LINE_ORDER.map(id => mk(id, GO_LINES[id])),
+      ...(both ? TTC_LINE_ORDER.map(id => mk(id, SUBWAY[id])) : []));
     paintPills();
   }
   buildPills();
+
+  // Combined mode: the TTC network joins the GO map. The TTC data file is
+  // small and local, so the first switch loads it, later switches are free.
+  async function setBoth(on) {
+    if (on && !ttcLines) {
+      try { ttcLines = (await (await fetch('data/ttc-lines.json')).json()).lines; buildTtcStations(); }
+      catch { return; }
+    }
+    both = on; state.mapBoth = on; save();
+    if (!on) {
+      if (TTC_LINE_ORDER.includes(filter)) filter = 'ALL';
+      if (selected?.net === 'ttc') { selected = null; closeDrawer(); }
+    }
+    buildPills();
+    renderSvg();
+    if (on && selected?.net === 'ttc' && !drawer.hidden) fillTtcDrawer(selected);
+  }
+  // The GTFS names the Bloor-Yonge interchange "Bloor" on Line 1 and
+  // "Yonge" on Line 2. Normalise both to the name everyone uses, so the
+  // two dots merge into one hub instead of landing 78 m apart.
+  function buildTtcStations() {
+    const displayName = (line, name) =>
+      (line === '1' && name === 'Bloor') || (line === '2' && name === 'Yonge') ? 'Bloor-Yonge' : name;
+    for (const id of TTC_LINE_ORDER) for (const s of ttcLines[id].stations) s.name = displayName(id, s.name);
+    const seen = new Map();
+    for (const id of TTC_LINE_ORDER) {
+      for (const s of ttcLines[id].stations) {
+        const cur = seen.get(s.name);
+        if (!cur) seen.set(s.name, { ...s, net: 'ttc', lines: [id] });
+        else {
+          if (!cur.lines.includes(id)) cur.lines.push(id);
+          // A hub's departures cover every line that serves it, and its
+          // dot sits between the two tracks.
+          cur.codes = [...new Set([...cur.codes, ...s.codes])];
+          cur.lat = (cur.lat + s.lat) / 2; cur.lng = (cur.lng + s.lng) / 2;
+        }
+      }
+    }
+    ttcStations = [...seen.values()];
+    ttcByName = Object.fromEntries(ttcStations.map(s => [s.name, s]));
+    for (const id of TTC_LINE_ORDER) {
+      const list = ttcLines[id].stations;
+      ttcByName[list[0].name].terminus = true;
+      ttcByName[list[list.length - 1].name].terminus = true;
+    }
+    for (const st of ttcStations) st.hub = st.lines.length > 1 || st.name === 'Union';
+  }
 
   function setFilter(id) {
     // Tapping a line switches just the line: the highlight changes and the
@@ -167,13 +240,15 @@ export function mountGoMap(ctx) {
     // fling the map around. Tapping the line that is already active fits
     // the whole line to the screen, so you can see it end to end.
     // "All lines" resets the view.
-    if (id !== 'ALL' && id === filter) { fitLine(id); return; }
+    if (id !== 'ALL' && id === filter) { TTC_LINE_ORDER.includes(id) ? fitTtcLine(id) : fitLine(id); return; }
     filter = id;
     paintPills();
     applyHighlight();
     updateLabels();
     if (id === 'ALL') animateCameraTo(0, 0, W, 550);
-    else if (selected && !drawer.hidden) updateStepper(selected);
+    else if (selected && !drawer.hidden) {
+      if (selected.net === 'ttc') fillTtcDrawer(selected); else updateStepper(selected);
+    }
   }
   function resetView() { closeDrawer(); setFilter('ALL'); }
 
@@ -190,17 +265,23 @@ export function mountGoMap(ctx) {
 
   // ---- search ----
   const drawDrop = () => {
-    const q = input.value.trim().toLowerCase();
+    const norm = s => s.toLowerCase().replace(/[.'-]/g, '');
+    const q = norm(input.value.trim());
     clr.hidden = !input.value;
-    if (!q || !stations.length) { drop.hidden = true; drop.replaceChildren(); return; }
+    // In combined mode the search covers both networks: a TTC-only name
+    // like St. Clair has to find the subway station, not just GO stops.
+    const pool = both ? [...stations, ...ttcStations] : stations;
+    if (!q || !pool.length) { drop.hidden = true; drop.replaceChildren(); return; }
     // Stations starting with the query come first, so "Milton" beats "Hamilton".
-    const hits = stations.filter(s => s.name.toLowerCase().includes(q))
-      .sort((a, b) => (a.name.toLowerCase().startsWith(q) ? 0 : 1) - (b.name.toLowerCase().startsWith(q) ? 0 : 1))
+    // Punctuation is ignored, so "St. Clair" finds the GTFS name "St Clair".
+    const hits = pool.filter(s => norm(s.name).includes(q))
+      .sort((a, b) => (norm(a.name).startsWith(q) ? 0 : 1) - (norm(b.name).startsWith(q) ? 0 : 1))
       .slice(0, 8);
+    const colorOf = id => TTC_LINE_ORDER.includes(id) ? SUBWAY[id].color : lines[id].color;
     drop.replaceChildren(...hits.map(s => h('button', { type: 'button', onclick: () => {
       input.value = s.name; drop.hidden = true; clr.hidden = false;
       selectStation(s);
-    } }, h('span', {}, s.name), h('span', { class: 'codes' }, ...s.lines.map(id => h('span', { class: 'code', style: `background:${lines[id].color}` }, id))))));
+    } }, h('span', {}, s.name), h('span', { class: 'codes' }, ...s.lines.map(id => h('span', { class: 'code', style: `background:${colorOf(id)}` }, id))))));
     drop.hidden = !hits.length;
   };
   input.addEventListener('input', drawDrop);
@@ -215,6 +296,7 @@ export function mountGoMap(ctx) {
   // every pointermove forces a layout each time, and that is what made
   // panning, pinching and the camera feel choppy on a phone.
   let svgRect = null;
+  let settleT = 0;
   function measureSvg() {
     if (!svg) return;
     const r = svg.getBoundingClientRect();
@@ -235,6 +317,7 @@ export function mountGoMap(ctx) {
     if (Math.abs(r - lastHitR) < 0.5) return;
     lastHitR = r;
     for (const el of stationEls.values()) el.hit.setAttribute('r', r.toFixed(1));
+    for (const el of ttcEls.values()) el.hit.setAttribute('r', r.toFixed(1));
   }
   function applyVb() {
     if (!svg) return;
@@ -316,6 +399,16 @@ export function mountGoMap(ctx) {
     const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
     animateCameraTo(clamp(cx - w / 2, 0, W - w), clamp(cy - (w * H / W) / 2, 0, H - (w * H / W)), w, 550);
   }
+  function fitTtcLine(id) {
+    if (!ttcLines) return;
+    const l = ttcLines[id];
+    const pts = [...l.shape, ...l.stations.map(s => [s.lat, s.lng])].map(([la, lo]) => [X(lo), Y(la)]);
+    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+    const w = clamp(Math.max(maxX - minX, (maxY - minY) * W / H) * 1.18, 140, W);
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    animateCameraTo(clamp(cx - w / 2, 0, W - w), clamp(cy - (w * H / W) / 2, 0, H - (w * H / W)), w, 550);
+  }
   function focusStation(st) {
     const sx = X(st.lng), sy = Y(st.lat);
     const r = svgRect || full.getBoundingClientRect();
@@ -349,6 +442,15 @@ export function mountGoMap(ctx) {
       const show = st.code === 'UN' || (st.terminus && !upTerminus) || (filter !== 'ALL' && st.lines.includes(filter)) || cam.w < 420;
       el.label.style.display = show ? '' : 'none';
     }
+    // At GO scale the whole TTC network is a small knot downtown, so its
+    // labels stay off until a TTC line is filtered or you zoom right in.
+    // The selected station's label always shows.
+    for (const st of ttcStations) {
+      const el = ttcEls.get(st.name);
+      if (!el) continue;
+      const show = (filter !== 'ALL' && st.lines.includes(filter)) || cam.w < 420 || st.name === selected?.name;
+      el.label.style.display = show ? '' : 'none';
+    }
   }
   function applyHighlight() {
     if (!lines) return;
@@ -362,8 +464,18 @@ export function mountGoMap(ctx) {
       t.main.style.opacity = on ? '' : '0.12';
       t.main.style.filter = hasFocus && on ? 'url(#map-glow)' : '';
     }
+    for (const t of ttcTrackEls) {
+      const on = !hasFocus || active.has(t.id);
+      t.casing.style.opacity = on ? '' : '0.1';
+      t.main.style.opacity = on ? '' : '0.12';
+      t.main.style.filter = hasFocus && on ? 'url(#map-glow)' : '';
+    }
     for (const [code, el] of stationEls) {
       const on = !hasFocus || code === selected?.code || el.lines.some(l => active.has(l));
+      el.g.style.opacity = on ? '' : '0.22';
+    }
+    for (const [name, el] of ttcEls) {
+      const on = !hasFocus || name === selected?.name || el.lines.some(l => active.has(l));
       el.g.style.opacity = on ? '' : '0.22';
     }
   }
@@ -412,6 +524,7 @@ export function mountGoMap(ctx) {
   function renderSvg() {
     if (!lines) return;
     lastHitR = -1;
+    ttcTrackEls = []; ttcEls = new Map();
     const t = theme;
     const old = svg;
     svg = svgEl('svg', { class: 'map-canvas', role: 'img', 'aria-label': 'GO train network map' });
@@ -481,12 +594,63 @@ export function mountGoMap(ctx) {
       stationEls.set(st.code, { g, label, lines: st.lines, hit });
     }
     vp.append(stns);
+    // The TTC network, on the same projection: at GO scale it is a small
+    // knot downtown, and it only renders in combined mode.
+    if (both && ttcLines) {
+      const ttracks = svgEl('g', {});
+      ttcTrackEls = [];
+      for (const id of TTC_LINE_ORDER) {
+        const l = ttcLines[id];
+        const pts = l.shape.map(([la, lo]) => `${X(lo).toFixed(1)},${Y(la).toFixed(1)}`).join(' ');
+        const casing = svgEl('polyline', { points: pts, class: 'map-track map-track-casing', stroke: SUBWAY[id].color, 'stroke-width': 7.5 });
+        const main = svgEl('polyline', { points: pts, class: 'map-track', stroke: SUBWAY[id].color, 'stroke-width': 4 });
+        ttracks.append(casing, main);
+        ttcTrackEls.push({ id, casing, main });
+      }
+      vp.append(ttracks);
+      const tstns = svgEl('g', {});
+      ttcEls = new Map();
+      for (const st of ttcStations) {
+        const x = X(st.lng), y = Y(st.lat);
+        const primary = SUBWAY[st.lines[0]];
+        const hit = svgEl('circle', { cx: x, cy: y, r: 17, fill: 'transparent' });
+        const g = svgEl('g', { class: 'map-stn', 'data-station': st.name, 'data-net': 'ttc' },
+          svgEl('title', {}, st.name), hit);
+        if (st.name === 'Union') {
+          g.append(
+            svgEl('circle', { cx: x, cy: y, r: 22, fill: '#FBBF24', opacity: 0.24 }),
+            svgEl('circle', { class: 'map-node', cx: x, cy: y, r: 13.5, fill: '#F59E0B', stroke: '#FFFFFF', 'stroke-width': 3.5 }),
+            svgEl('circle', { cx: x, cy: y, r: 4.5, fill: '#0B0F17', 'pointer-events': 'none' }));
+        } else if (st.hub) {
+          g.append(
+            svgEl('circle', { class: 'map-node', cx: x, cy: y, r: 7.8, fill: t.stationFill, stroke: primary.color, 'stroke-width': 3.6 }),
+            svgEl('circle', { cx: x, cy: y, r: 2.4, fill: primary.color, 'pointer-events': 'none' }));
+        } else {
+          g.append(svgEl('circle', { class: 'map-node', cx: x, cy: y, r: 5.5, fill: t.stationFill, stroke: primary.color, 'stroke-width': 3 }));
+        }
+        const label = svgEl('text', { class: 'map-label' + (st.hub ? ' hub' : ''), x, y: y + 19, 'text-anchor': 'middle', 'font-size': st.name === 'Union' ? 14.5 : st.hub ? 11.2 : 9.8, fill: t.text, stroke: t.canvas, 'stroke-width': 3.5 }, st.name);
+        g.append(label);
+        tstns.append(g);
+        ttcEls.set(st.name, { g, label, lines: st.lines, hit });
+      }
+      vp.append(tstns);
+    }
     vp.append(svgEl('rect', { x: 0, y: 0, width: W, height: H, fill: 'url(#map-vig)', 'pointer-events': 'none' }));
     svg.append(defs, vp);
     svg._radar = radar;
     if (old) old.remove();
     full.prepend(svg);
+    loadingEl.remove();
     measureSvg();
+    // The view-enter animation (0.3 s) is often still running when the
+    // canvas first renders, so the rect above can sit up to 10 px low.
+    // Re-measure once the layout has settled, and never during a camera
+    // animation, or taps land a station off.
+    clearTimeout(settleT);
+    settleT = setTimeout(function settle() {
+      if (animId) { settleT = setTimeout(settle, 400); return; }
+      measureSvg();
+    }, 400);
     attachPointerHandlers();
     applyHighlight();
     renderRadar();
@@ -498,8 +662,9 @@ export function mountGoMap(ctx) {
     svg._radar.replaceChildren();
     if (!selected) return;
     const st = selected;
-    const color = st.code === 'UN' ? '#FBBF24' : lines[st.lines[0]].color;
-    const r = st.code === 'UN' ? 18 : 11;
+    const isUnion = st.code === 'UN' || (st.net === 'ttc' && st.name === 'Union');
+    const color = isUnion ? '#FBBF24' : st.net === 'ttc' ? SUBWAY[st.lines[0]].color : lines[st.lines[0]].color;
+    const r = isUnion ? 18 : 11;
     for (const cls of ['map-radar', 'map-radar d2']) {
       svg._radar.append(svgEl('circle', { cx: X(st.lng), cy: Y(st.lat), r, fill: 'none', stroke: color, 'stroke-width': 2.5, class: cls }));
     }
@@ -560,10 +725,11 @@ export function mountGoMap(ctx) {
           // The hit circles are ~19px on screen, so in the Union cluster
           // they overlap and the topmost group is not always the one the
           // finger meant. Pick the station nearest the tap instead, as
-          // long as it is inside the current hit radius.
+          // long as it is inside the current hit radius. In combined mode
+          // the search covers both networks.
           const p = clientToSvg(e.clientX, e.clientY);
           let best = null, bd = Infinity;
-          for (const st of stations) {
+          for (const st of both ? [...stations, ...ttcStations] : stations) {
             const d = Math.hypot(X(st.lng) - p.x, Y(st.lat) - p.y);
             if (d < bd) { bd = d; best = st; }
           }
@@ -604,7 +770,7 @@ export function mountGoMap(ctx) {
     renderRadar();
     updateLabels();
     if (zoom) focusStation(st);
-    fillDrawer(st);
+    if (st.net === 'ttc') fillTtcDrawer(st); else fillDrawer(st);
   }
   async function loadDeps() {
     if (!selected) return;
@@ -643,6 +809,8 @@ export function mountGoMap(ctx) {
     nextBtn.onclick = idx >= 0 && idx < order.length - 1 ? () => selectStation(byCode[order[idx + 1]]) : null;
   }
   function fillDrawer(st) {
+    clearTimeout(drawerCloseTimer);
+    drawer.classList.remove('closing');
     const primary = lines[st.lines[0]];
     zoneBadge.hidden = !zones[st.code];
     if (zones[st.code]) zoneBadge.textContent = 'Fare Zone ' + zones[st.code];
@@ -673,11 +841,91 @@ export function mountGoMap(ctx) {
     depTick = setInterval(drawDeps, 1000);
     loadDeps();
   }
+  // The TTC drawer in combined mode: same shape as the GO drawer, with
+  // subway departures and a Board here that switches the agency to TTC.
+  function activeTtcLine() {
+    if (!selected || selected.net !== 'ttc') return null;
+    return filter !== 'ALL' && selected.lines.includes(filter) ? filter : selected.lines[0];
+  }
+  function fillTtcDrawer(st) {
+    clearTimeout(drawerCloseTimer);
+    drawer.classList.remove('closing');
+    const line = activeTtcLine();
+    zoneBadge.hidden = true;
+    transfersSec.hidden = true;
+    hubBadge.hidden = !(st.name === 'Union' || st.lines.length > 1);
+    hubBadge.textContent = st.name === 'Union' ? 'Central hub' : 'Multi-line';
+    drawerName.textContent = st.name;
+    linePills.replaceChildren(...st.lines.map(id => {
+      const b = h('button', { class: 'linepill', type: 'button', style: `background:${SUBWAY[id].color}`, 'aria-pressed': String(id === line) }, SUBWAY[id].name);
+      b.onclick = () => setFilter(id);
+      return b;
+    }));
+    updateTtcStepper(st);
+    boardBtn.style.background = SUBWAY[line].color;
+    boardBtn.onclick = () => {
+      state.agency = 'ttc';
+      state.ttc = { line, station: { name: st.name, lat: st.lat, lng: st.lng, codes: st.codes }, dir: null };
+      save(); ctx.navigate('board');
+    };
+    drawer.hidden = false;
+    deps = []; depErr = null; drawTtcDeps();
+    clearInterval(depTimer); clearInterval(depTick);
+    depTimer = setInterval(loadTtcDeps, REFRESH_MS);
+    depTick = setInterval(drawTtcDeps, 1000);
+    loadTtcDeps();
+  }
+  async function loadTtcDeps() {
+    if (!selected || selected.net !== 'ttc') return;
+    const line = activeTtcLine();
+    try { deps = await fetchDepartures({ kind: 'subway', codes: selected.codes, line }); depErr = null; }
+    catch (e) { deps = []; depErr = e; }
+    drawTtcDeps();
+  }
+  function drawTtcDeps() {
+    const now = Date.now();
+    clockEl.textContent = fmtClock(now);
+    if (!selected || selected.net !== 'ttc') return;
+    if (depErr) { depsEl.replaceChildren(h('p', { class: 'note' }, errorText(depErr))); return; }
+    const list = deps.filter(d => d.ts > now - 30000).slice(0, 5);
+    if (!list.length) { depsEl.replaceChildren(h('p', { class: 'note' }, 'No departures in the next little while.')); return; }
+    depsEl.replaceChildren(...list.map(d => {
+      const m = minsUntil(d.ts, now);
+      return h('div', { class: 'dep' },
+        h('span', { class: 'code', style: `background:${SUBWAY[d.line]?.color || '#555555'}` }, d.line || '?'),
+        h('div', { class: 'main' },
+          h('div', { class: 'dest' }, d.dest || d.lineName || ''),
+          h('div', { class: 'meta' }, fmtClock(d.ts))),
+        h('span', { class: 'mins' }, m <= 0 ? 'Now' : m + ' min'));
+    }));
+  }
+  function updateTtcStepper(st) {
+    const line = activeTtcLine();
+    const order = ttcLines[line].stations.map(s => s.name);
+    const idx = order.indexOf(st.name);
+    prevBtn.disabled = idx <= 0;
+    nextBtn.disabled = idx < 0 || idx >= order.length - 1;
+    prevBtn.textContent = idx > 0 ? '← ' + order[idx - 1] : 'Line end';
+    nextBtn.textContent = idx >= 0 && idx < order.length - 1 ? order[idx + 1] + ' →' : 'Line end';
+    prevBtn.onclick = idx > 0 ? () => selectStation(ttcByName[order[idx - 1]]) : null;
+    nextBtn.onclick = idx >= 0 && idx < order.length - 1 ? () => selectStation(ttcByName[order[idx + 1]]) : null;
+  }
   function closeDrawer() {
+    if (drawer.hidden) return;
+    // The drawer slides away instead of vanishing, like the sheets do.
+    clearTimeout(drawerCloseTimer);
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce) { doCloseDrawer(); return; }
+    drawer.classList.add('closing');
+    drawerCloseTimer = setTimeout(doCloseDrawer, 200);
+  }
+  function doCloseDrawer() {
+    drawer.classList.remove('closing');
     drawer.hidden = true;
     clearInterval(depTimer); clearInterval(depTick);
     // The radar stays on the station the board is set to, if any.
     selected = state.go.stop?.code ? byCode[state.go.stop.code] || null : null;
+    if (!selected && both && state.ttc.station?.name) selected = ttcByName[state.ttc.station.name] || null;
     applyHighlight(); renderRadar(); updateLabels();
   }
 
@@ -685,16 +933,19 @@ export function mountGoMap(ctx) {
   async function load() {
     let res;
     try {
-      const [a, b, c] = await Promise.all([
-        fetch('data/go-lines.json'), fetch('data/go-fares.json'), fetch('data/network.json')
+      const [a, b, c, d] = await Promise.all([
+        fetch('data/go-lines.json'), fetch('data/go-fares.json'), fetch('data/network.json'),
+        // Combined mode opens with the TTC network already drawn.
+        state.mapBoth ? fetch('data/ttc-lines.json').then(r => r.json()).catch(() => null) : Promise.resolve(null)
       ]);
-      res = { lines: await a.json(), fares: await b.json(), net: await c.json() };
+      res = { lines: await a.json(), fares: await b.json(), net: await c.json(), ttc: d };
     } catch {
       full.replaceChildren(h('p', { class: 'note' }, 'Could not load the GO map.'));
       return;
     }
     lines = res.lines.lines; // the file wraps the lines object in a top-level "lines" key
     zones = res.fares.zoneOf || {};
+    if (res.ttc) { ttcLines = res.ttc.lines; buildTtcStations(); }
     for (const e of res.net.edges || []) {
       if (e.mode === 'transfer' && typeof e.a === 'string' && e.a.startsWith('go:')) {
         const m = /^ttc:(\d+):/.exec(e.b || '');
@@ -705,7 +956,7 @@ export function mountGoMap(ctx) {
     for (const id of LINE_ORDER) {
       for (const s of lines[id].stations) {
         // The GTFS calls it "Union"; everyone calls it Union Station.
-        if (!seen.has(s.code)) seen.set(s.code, { ...s, name: s.code === 'UN' ? 'Union Station' : s.name, lines: [id] });
+        if (!seen.has(s.code)) seen.set(s.code, { ...s, net: 'go', name: s.code === 'UN' ? 'Union Station' : s.name, lines: [id] });
         else if (!seen.get(s.code).lines.includes(id)) seen.get(s.code).lines.push(id);
       }
     }
@@ -738,6 +989,7 @@ export function mountGoMap(ctx) {
   return { unmount() {
     cancelAnim();
     clearInterval(depTimer); clearInterval(depTick);
+    clearTimeout(drawerCloseTimer);
     document.removeEventListener('click', closeDrop);
     window.removeEventListener('resize', onResize);
     document.body.classList.remove('map-nav-seamless');

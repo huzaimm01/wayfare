@@ -19,6 +19,12 @@ async function getJson(url) {
   return r.json();
 }
 
+async function getText(url) {
+  const r = await fetch(url, { headers: UA });
+  if (!r.ok) throw new Error('upstream ' + r.status);
+  return r.text();
+}
+
 // First array of objects found breadth-first. Metrolinx wraps lists in differently named keys.
 function findArray(j) {
   const q = [j];
@@ -117,8 +123,7 @@ async function ttcPredict(p) {
 }
 
 // TTC's own station screens use this undocumented endpoint. Its response shape is not published,
-// so we collect anything that looks like "minutes until arrival" and pass the raw shape on request
-// (?debug=1) so you can adjust this after one real call.
+// so we collect anything that looks like "minutes until arrival".
 async function subway(p) {
   const codes = must(p.get('codes'), /^\d{4,6}(,\d{4,6}){0,5}$/).split(',');
   const settled = await Promise.allSettled(codes.map(c => getJson(NTAS + c)));
@@ -149,17 +154,98 @@ async function subway(p) {
     items.push({ ts: now + m * 60000, dirText, trainId: id, message: msg });
   }));
   items.sort((a, b) => a.ts - b.ts);
-  return p.get('debug') ? { items, raw: ok } : { items };
+  return { items };
+}
+
+// ---- service alerts ----
+// GO: Metrolinx ServiceUpdate/ServiceAlert/All, same key as departures.
+// Shape (from the API help): Messages.Message[] with SubjectEnglish,
+// BodyEnglish, Lines[].Code, Stops[].Code, Status, PostedDateTime. The live
+// shape has drifted before, so pick fields by name and tolerate wrappers.
+async function goAlerts(env) {
+  const j = await getJson(`${MX}/ServiceUpdate/ServiceAlert/All?key=${encodeURIComponent(env.METROLINX_API_KEY)}`);
+  const msgs = findArray(j).filter(o => pick(o, 'SubjectEnglish', 'Subject', 'BodyEnglish', 'Body'));
+  return { alerts: msgs.map(m => {
+    const lines = arr(pick(m, 'Lines')).flatMap(l => arr(l.Line || l)).map(x => String(pick(x, 'Code') ?? x)).filter(Boolean);
+    const stops = arr(pick(m, 'Stops')).flatMap(l => arr(l.Stop || l)).map(x => String(pick(x, 'Code') ?? x)).filter(Boolean);
+    return {
+      id: String(pick(m, 'Code') ?? ''),
+      text: String(pick(m, 'SubjectEnglish', 'Subject') ?? pick(m, 'BodyEnglish', 'Body') ?? ''),
+      lines, stops,
+      posted: String(pick(m, 'PostedDateTime') ?? '')
+    };
+  }).filter(a => a.text) };
+}
+
+// TTC: the GTFS-RT alerts feed also serves textproto (?format=text), which
+// parses with plain string work, no protobuf dependency. The subway feed
+// covers all five subway lines; each entity carries header_text and
+// informed_entity { route_id, stop_id } pairs.
+function unesc(s) { return s.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\n/g, ' '); }
+function protoText(block, field) {
+  const i = block.indexOf(field);
+  if (i < 0) return '';
+  const m = /text:\s*"((?:[^"\\]|\\.)*)"/.exec(block.slice(i));
+  return m ? unesc(m[1]) : '';
+}
+function parseTtcAlerts(text) {
+  const out = [], re = /entity\s*\{/g;
+  let m;
+  while ((m = re.exec(text))) {
+    let i = m.index + m[0].length, depth = 1;
+    while (i < text.length && depth > 0) {
+      if (text[i] === '{') depth++;
+      else if (text[i] === '}') depth--;
+      i++;
+    }
+    const b = text.slice(m.index, i);
+    const txt = protoText(b, 'header_text') || protoText(b, 'description_text');
+    if (!txt) continue;
+    out.push({
+      id: (/^\s*id:\s*"([^"]*)"/m.exec(b) || [])[1] || '',
+      text: txt,
+      lines: [...new Set([...b.matchAll(/route_id:\s*"([^"]*)"/g)].map(x => x[1]))],
+      stops: [...new Set([...b.matchAll(/stop_id:\s*"([^"]*)"/g)].map(x => x[1]))],
+      cause: (/cause:\s*([A-Z_]+)/.exec(b) || [])[1] || '',
+      effect: (/effect:\s*([A-Z_]+)/.exec(b) || [])[1] || ''
+    });
+  }
+  return out;
+}
+async function ttcAlerts() {
+  const text = await getText('https://gtfsrt.ttc.ca/alerts/subway?format=text');
+  return { alerts: parseTtcAlerts(text) };
 }
 
 const routes = {
   '/go/stops':    { ttl: 86400, run: (p, env) => goStops(env) },
   '/go/next':     { ttl: 15,    run: (p, env) => goNext(p, env) },
+  '/go/alerts':   { ttl: 300,   run: (p, env) => goAlerts(env) },
   '/ttc/routes':  { ttl: 86400, run: () => ttcRoutes() },
   '/ttc/route':   { ttl: 86400, run: p => ttcRoute(p) },
   '/ttc/predict': { ttl: 10,    run: p => ttcPredict(p) },   // Umo IQ asks for at most one poll per 10 s
-  '/ttc/subway':  { ttl: 10,    run: p => subway(p) }
+  '/ttc/subway':  { ttl: 10,    run: p => subway(p) },
+  '/ttc/alerts':  { ttl: 300,   run: () => ttcAlerts() }
 };
+
+// Per-IP rate limit (per isolate; Cloudflare runs many isolates, so this is
+// a flood brake, not a global quota — dashboard Rate Limiting is the stronger
+// control). Normal use is ~3 req/min (20 s board refresh) plus short journey
+// bursts; 120/min per IP leaves ample headroom and stops one client looping
+// distinct stop codes to defeat the cache and burn the Metrolinx quota.
+const RATE_LIMIT = 120, RATE_WINDOW_MS = 60000;
+const rateHits = new Map(); // ip -> { count, reset }
+function rateLimited(req) {
+  const ip = req.headers.get('cf-connecting-ip')
+    || (req.headers.get('x-forwarded-for') || '').split(',')[0].trim()
+    || 'unknown';
+  const now = Date.now();
+  if (rateHits.size > 5000) for (const [k, v] of rateHits) if (v.reset <= now) rateHits.delete(k);
+  let e = rateHits.get(ip);
+  if (!e || e.reset <= now) { e = { count: 0, reset: now + RATE_WINDOW_MS }; rateHits.set(ip, e); }
+  e.count++;
+  return { limited: e.count > RATE_LIMIT, retryAfter: Math.ceil((e.reset - now) / 1000) };
+}
 
 // Per-isolate memory cache. Cloudflare's Cache API does not work on *.workers.dev, so this is the portable option.
 const mem = new Map();
@@ -180,6 +266,8 @@ export default {
   async fetch(req, env) {
     const c = cors(req, env);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...c, 'access-control-allow-methods': 'GET', 'access-control-max-age': '86400' } });
+    const rl = rateLimited(req);
+    if (rl.limited) return reply({ error: 'too many requests' }, 429, c, 0, { 'retry-after': String(rl.retryAfter) });
     if (req.method !== 'GET') return reply({ error: 'method not allowed' }, 405, c);
     const url = new URL(req.url);
     const r = routes[url.pathname];

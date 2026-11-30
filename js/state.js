@@ -1,6 +1,7 @@
 const KEY = 'wf_v1';
 const base = () => ({
   agency: 'go', view: 'board', colour: true, mapTheme: 'dark',
+  walk: null, spare: 2, grey: false, minimal: false, mapBoth: false,
   go: { stop: null, line: null, dir: null },
   ttc: { line: '1', station: null, dir: null },
   surface: { route: null, routeTitle: null, dir: null, stop: null },

@@ -32,6 +32,17 @@ export const GO_LINES = {
 };
 export const GO_BUS = { name: 'GO Bus', color: '#00843D' };
 
+// One-tap stations on the board. Coordinates and codes are copied from
+// data/go-lines.json and data/ttc-lines.json, so a favourite never needs a
+// map tap to resolve. Bloor is the Bloor-Yonge hub: Line 1's codes plus
+// Line 2's, so alerts and departures match on either line.
+export const FAVOURITES = [
+  { label: 'Milton', agency: 'go', code: 'ML', name: 'Milton', line: 'MI', lat: 43.52364, lng: -79.867172 },
+  { label: 'Union', agency: 'go', code: 'UN', name: 'Union Station', line: 'MI', lat: 43.645195, lng: -79.3806 },
+  { label: 'Kipling', agency: 'ttc', line: '2', name: 'Kipling', lat: 43.63752, lng: -79.53579, codes: ['13785', '14948'] },
+  { label: 'Bloor', agency: 'ttc', line: '1', name: 'Bloor-Yonge', lat: 43.670785, lng: -79.38601, codes: ['13864', '13863', '13756', '13755'] }
+];
+
 // Letter -> terminal. Used to turn the arrival text into N/E/S/W. Line 1 is a U shape, so
 // here N means "toward Finch" and S means "toward Vaughan Metropolitan Centre". Change if you prefer.
 export const SUBWAY = {

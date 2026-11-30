@@ -5,7 +5,7 @@ import { REFRESH_MS, TTC_SURFACE_COLOR } from './config.js';
 import { errorText } from './board.js';
 
 export function mountLeave(ctx) {
-  const { state, root, header } = ctx;
+  const { state, root, header, save } = ctx;
   const t = state.target;
   root.className = 'top';
   setText(header.title, 'Leave by');
@@ -19,9 +19,11 @@ export function mountLeave(ctx) {
   ctx.setPalette(t.color || TTC_SURFACE_COLOR);
   setText(header.dir, t.dir || '·');
 
-  let deps = [], err = null, walk = null, locNote = '', walkAuto = false;
-  const walkIn = h('input', { class: 'field', type: 'number', min: '0', max: '120', inputmode: 'numeric', 'aria-label': 'Walking minutes', oninput: () => { walk = walkIn.value === '' ? null : Math.max(0, Number(walkIn.value)); walkAuto = false; draw(); } });
-  const spareIn = h('input', { class: 'field', type: 'number', min: '0', max: '30', value: '2', inputmode: 'numeric', 'aria-label': 'Spare minutes', oninput: draw });
+  // The walk and spare times are saved, so the board can show "Leave in
+  // X min" without opening this view, and they survive a reload.
+  let deps = [], err = null, walk = state.walk ?? null, locNote = '', walkAuto = false;
+  const walkIn = h('input', { class: 'field', type: 'number', min: '0', max: '120', inputmode: 'numeric', 'aria-label': 'Walking minutes', value: walk == null ? '' : String(walk), oninput: () => { walk = walkIn.value === '' ? null : Math.max(0, Number(walkIn.value)); walkAuto = false; state.walk = walk; save(); draw(); } });
+  const spareIn = h('input', { class: 'field', type: 'number', min: '0', max: '30', value: String(state.spare ?? 2), inputmode: 'numeric', 'aria-label': 'Spare minutes', oninput: () => { state.spare = Number(spareIn.value) || 0; save(); draw(); } });
   const noteEl = h('p', { class: 'note small left' });
   const list = h('ul', { class: 'list leave' });
   const locBtn = h('button', { class: 'btn wide', type: 'button', onclick: useLocation }, 'Use my location');
@@ -39,7 +41,7 @@ export function mountLeave(ctx) {
 
   async function useLocation() {
     if (t.lat == null) { locNote = 'This stop has no coordinates in the feed. Enter your walking time instead.'; return draw(); }
-    try { const pos = await getPosition(); walk = walkMinutes(pos, t); walkAuto = true; walkIn.value = String(walk); locNote = 'Estimated from straight-line distance, not a mapped walking route.'; }
+    try { const pos = await getPosition(); walk = walkMinutes(pos, t); walkAuto = true; walkIn.value = String(walk); state.walk = walk; save(); locNote = 'Estimated from straight-line distance, not a mapped walking route.'; }
     catch { locNote = 'Location is off or blocked. Enter your walking time instead.'; }
     draw();
   }

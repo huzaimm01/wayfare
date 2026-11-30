@@ -37,3 +37,11 @@ export async function fetchDepartures(t) {
 }
 
 export const matches = (t, d) => (!t.line || d.line === t.line) && (!t.dir || !d.dir || d.dir === t.dir);
+
+// Service alerts, one shape for both agencies:
+// { id, text, lines[], stops[] }. A failed fetch is the caller's problem:
+// the board treats it as "no alerts" and shows nothing, never an error.
+export async function fetchAlerts(kind) {
+  const j = kind === 'go' ? await api.goAlerts() : await api.ttcAlerts();
+  return Array.isArray(j.alerts) ? j.alerts.filter(a => a && a.text) : [];
+}
