@@ -16,7 +16,7 @@ let subway = null; // station data built by tools/build-subway.mjs
 const views = { board: mountBoard, surface: mountSurface, leave: mountLeave, journey: mountJourney };
 let current = null;
 
-// The bars use Apple's neutral glass, so the logo reverses with the OS appearance:
+// The bars are flat solid surfaces, so the logo reverses with the OS appearance:
 // white logo in dark mode, colour logo in light mode.
 const barDark = () => window.matchMedia('(prefers-color-scheme: dark)').matches;
 const logoSrc = () => {
@@ -101,7 +101,6 @@ function openMenu() {
     h('h2', {}, 'Menu'),
     h('p', { class: 'sec' }, 'Agency'),
     seg,
-    h('button', { class: 'btn wide ghost', type: 'button', disabled: true }, 'Local transit (not connected yet)'),
     h('p', { class: 'sec' }, 'Display'),
     h('div', { class: 'switch-row' }, h('span', {}, 'Colour'), sw),
     h('div', { class: 'switch-row' }, h('span', {}, 'Colour delete'), greySw),

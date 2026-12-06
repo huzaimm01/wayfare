@@ -462,13 +462,11 @@ export function mountGoMap(ctx) {
       const on = !hasFocus || active.has(t.id);
       t.casing.style.opacity = on ? '' : '0.1';
       t.main.style.opacity = on ? '' : '0.12';
-      t.main.style.filter = hasFocus && on ? 'url(#map-glow)' : '';
     }
     for (const t of ttcTrackEls) {
       const on = !hasFocus || active.has(t.id);
       t.casing.style.opacity = on ? '' : '0.1';
       t.main.style.opacity = on ? '' : '0.12';
-      t.main.style.filter = hasFocus && on ? 'url(#map-glow)' : '';
     }
     for (const [code, el] of stationEls) {
       const on = !hasFocus || code === selected?.code || el.lines.some(l => active.has(l));
@@ -534,13 +532,7 @@ export function mountGoMap(ctx) {
         svgEl('path', { d: 'M 50 0 L 0 0 0 50', fill: 'none', stroke: t.grid, 'stroke-width': 1 })),
       svgEl('pattern', { id: 'map-grid-major', width: 250, height: 250, patternUnits: 'userSpaceOnUse' },
         svgEl('rect', { width: 250, height: 250, fill: 'url(#map-grid)' }),
-        svgEl('path', { d: 'M 250 0 L 0 0 0 250', fill: 'none', stroke: t.gridMajor, 'stroke-width': 1 })),
-      svgEl('radialGradient', { id: 'map-vig', cx: '50%', cy: '42%', r: '78%' },
-        svgEl('stop', { offset: '62%', 'stop-color': '#000000', 'stop-opacity': 0 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#000000', 'stop-opacity': 0.16 })),
-      svgEl('filter', { id: 'map-glow', x: '-40%', y: '-40%', width: '180%', height: '180%' },
-        svgEl('feGaussianBlur', { stdDeviation: 3.5, result: 'blur' }),
-        svgEl('feMerge', {}, svgEl('feMergeNode', { in: 'blur' }), svgEl('feMergeNode', { in: 'SourceGraphic' }))));
+        svgEl('path', { d: 'M 250 0 L 0 0 0 250', fill: 'none', stroke: t.gridMajor, 'stroke-width': 1 })));
     const vp = svgEl('g', {});
     vp.append(svgEl('rect', { x: -1500, y: -1500, width: 5000, height: 4500, fill: 'url(#map-grid-major)' }));
     const lake = lakePath();
@@ -635,7 +627,6 @@ export function mountGoMap(ctx) {
       }
       vp.append(tstns);
     }
-    vp.append(svgEl('rect', { x: 0, y: 0, width: W, height: H, fill: 'url(#map-vig)', 'pointer-events': 'none' }));
     svg.append(defs, vp);
     svg._radar = radar;
     if (old) old.remove();
