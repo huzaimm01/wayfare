@@ -10,6 +10,12 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="assets/wayfare.svg">
 <meta name="description" content="Next GO, TTC subway, bus and streetcar departures, and when to leave to catch them.">
+<!-- CSP: scripts and data are same-origin except the transit Worker and Google Fonts.
+     style-src keeps 'unsafe-inline' because the app sets inline style attributes
+     for line colours (js/go-map.js, js/ttc-map.js, js/journey.js) — that is the
+     known tradeoff; script injection is still fully blocked. GitHub Pages cannot
+     send these as headers, so the meta tag is the only route. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' https://wayfare.huzaimm01.workers.dev https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
 <title>Wayfare</title>
 <link rel="icon" type="image/svg+xml" href="assets/wayfare.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
