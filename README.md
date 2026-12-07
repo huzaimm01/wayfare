@@ -1,6 +1,6 @@
 # Wayfare
 
-Next GO, TTC subway, bus and streetcar departures, and when to leave to catch them.
+Next GO, TTC subway, bus and streetcar departures, and when to leave to catch them + extra options, like “comfort” (minimize TTC and prioritize GO Train wherever possible so you can get work done on the train or just not deal with the TTC).
 
 Live at https://wayfare.huzaim.ca
 
@@ -19,7 +19,7 @@ Live at https://wayfare.huzaim.ca
 
 ## What it does not do
 
-- No YRT, MiWay, Brampton or DRT yet. Each needs its own adapter.
+- No YRT, MiWay, Brampton or DRT yet. Each needs its own adapter and data source.
 - Times are the next few departures from the live feed. Not the full day timetable.
 - Walking time is straight line distance with a detour factor. Not a routed path.
 
